@@ -146,7 +146,7 @@ def float32_to_uint8_np(
         if dither_mask is not None:
             dither = dither * dither_mask
         return np.clip(np.floor((256.0 * x + dither)), 0, 255).astype(np.uint8)
-    return np.clip(np.floor((256.0 * x)), 0, 255).astype(torch.uint8)
+    return np.clip(np.floor((256.0 * x)), 0, 255).astype(np.uint8)
 
 
 def convert_data(data):
@@ -189,13 +189,14 @@ class ImageProcessor:
 
         if not batched:
             image = image[None, ...]
-        image = F.interpolate(
-            image.permute(0, 3, 1, 2),
-            (size, size),
-            mode="bilinear",
-            align_corners=False,
-            antialias=True,
-        ).permute(0, 2, 3, 1)
+        if image.shape[1] != size or image.shape[2] != size:
+            image = F.interpolate(
+                image.permute(0, 3, 1, 2),
+                (size, size),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            ).permute(0, 2, 3, 1)
         if not batched:
             image = image[0]
         return image

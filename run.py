@@ -2,13 +2,30 @@ import argparse
 import os
 from contextlib import nullcontext
 
-import rembg
 import torch
 from PIL import Image
 from tqdm import tqdm
 
 from sf3d.system import SF3D
-from sf3d.utils import get_device, remove_background, resize_foreground
+from sf3d.utils import (
+    get_autocast_dtype,
+    get_device,
+    new_rembg_session,
+    remove_background,
+    resize_foreground,
+)
+
+
+def configure_torch_runtime() -> None:
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -31,7 +48,7 @@ if __name__ == "__main__":
         "--foreground-ratio",
         default=0.85,
         type=float,
-        help="Ratio of the foreground size to the image size. Only used when --no-remove-bg is not specified. Default: 0.85",
+        help="Ratio of the foreground size to the image size after background handling. Default: 0.85",
     )
     parser.add_argument(
         "--output-dir",
@@ -44,6 +61,26 @@ if __name__ == "__main__":
         default=1024,
         type=int,
         help="Texture atlas resolution. Default: 1024",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Prefer speed: use 256px textures, disable remeshing, and skip normal-map baking.",
+    )
+    parser.add_argument(
+        "--no-remove-bg",
+        action="store_true",
+        help="Skip rembg background removal. Best for pre-cut RGBA images.",
+    )
+    parser.add_argument(
+        "--skip-normal-map",
+        action="store_true",
+        help="Skip tangent-space normal-map baking for faster texture export.",
+    )
+    parser.add_argument(
+        "--geometry-only",
+        action="store_true",
+        help="Export an untextured GLB and skip UV unwrap/texture baking.",
     )
     parser.add_argument(
         "--remesh_option",
@@ -62,10 +99,16 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    # Ensure args.device contains cuda
     devices = ["cuda", "mps", "cpu"]
-    if not any(args.device in device for device in devices):
+    requested_device_type = torch.device(args.device).type
+    if requested_device_type not in devices:
         raise ValueError("Invalid device. Use cuda, mps or cpu")
+
+    if args.fast:
+        args.texture_resolution = min(args.texture_resolution, 256)
+        args.remesh_option = "none"
+        args.target_vertex_count = -1
+        args.skip_normal_map = True
 
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
@@ -73,6 +116,8 @@ if __name__ == "__main__":
     device = args.device
     if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
         device = "cpu"
+    device_type = torch.device(device).type
+    configure_torch_runtime()
 
     print("Device used: ", device)
 
@@ -84,15 +129,24 @@ if __name__ == "__main__":
     model.to(device)
     model.eval()
 
-    rembg_session = rembg.new_session()
+    rembg_session_cache = [None]
+
+    def get_rembg_session():
+        if rembg_session_cache[0] is None:
+            rembg_session_cache[0] = new_rembg_session()
+        return rembg_session_cache[0]
+
     images = []
     idx = 0
     for image_path in args.image:
 
         def handle_image(image_path, idx):
-            image = remove_background(
-                Image.open(image_path).convert("RGBA"), rembg_session
-            )
+            image = Image.open(image_path).convert("RGBA")
+            if not args.no_remove_bg:
+                rembg_session = (
+                    get_rembg_session() if image.getextrema()[3][0] == 255 else None
+                )
+                image = remove_background(image, rembg_session)
             image = resize_foreground(image, args.foreground_ratio)
             os.makedirs(os.path.join(output_dir, str(idx)), exist_ok=True)
             image.save(os.path.join(output_dir, str(idx), "input.png"))
@@ -113,21 +167,28 @@ if __name__ == "__main__":
 
     for i in tqdm(range(0, len(images), args.batch_size)):
         image = images[i : i + args.batch_size]
-        if torch.cuda.is_available():
+        if device_type == "cuda":
             torch.cuda.reset_peak_memory_stats()
-        with torch.no_grad():
-            with torch.autocast(
-                device_type=device, dtype=torch.bfloat16
-            ) if "cuda" in device else nullcontext():
+        with torch.inference_mode():
+            context = (
+                torch.autocast(
+                    device_type="cuda", dtype=get_autocast_dtype(device)
+                )
+                if device_type == "cuda"
+                else nullcontext()
+            )
+            with context:
                 mesh, glob_dict = model.run_image(
                     image,
                     bake_resolution=args.texture_resolution,
                     remesh=args.remesh_option,
                     vertex_count=args.target_vertex_count,
+                    bake_normal=not args.skip_normal_map,
+                    bake_texture=not args.geometry_only,
                 )
-        if torch.cuda.is_available():
+        if device_type == "cuda":
             print("Peak Memory:", torch.cuda.max_memory_allocated() / 1024 / 1024, "MB")
-        elif torch.backends.mps.is_available():
+        elif device_type == "mps":
             print(
                 "Peak Memory:", torch.mps.driver_allocated_memory() / 1024 / 1024, "MB"
             )

@@ -1,4 +1,6 @@
+import json
 import os
+import struct
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, List, Literal, Optional, Tuple, Union
@@ -12,7 +14,6 @@ from huggingface_hub import hf_hub_download
 from jaxtyping import Float
 from omegaconf import OmegaConf
 from PIL import Image
-from safetensors.torch import load_model
 from torch import Tensor
 
 from sf3d.models.isosurface import MarchingTetrahedraHelper
@@ -27,7 +28,7 @@ from sf3d.models.utils import (
     normalize,
     scale_tensor,
 )
-from sf3d.utils import create_intrinsic_from_fov_deg, default_cond_c2w, get_device
+from sf3d.utils import create_intrinsic_from_fov_deg, default_cond_c2w
 
 try:
     from texture_baker import TextureBaker
@@ -78,6 +79,41 @@ class SF3D(BaseModule):
 
     cfg: Config
 
+    @staticmethod
+    def _load_safetensors_no_mmap(filepath: str) -> dict:
+        """Load a safetensors file using pure Python I/O to avoid Windows pagefile
+        segfaults caused by the C++ mmap backend."""
+        _dtype_map = {
+            "F64": torch.float64,
+            "F32": torch.float32,
+            "F16": torch.float16,
+            "BF16": torch.bfloat16,
+            "I64": torch.int64,
+            "I32": torch.int32,
+            "I16": torch.int16,
+            "I8": torch.int8,
+            "U8": torch.uint8,
+            "BOOL": torch.bool,
+        }
+        state_dict: dict = {}
+        with open(filepath, "rb") as f:
+            header_size = struct.unpack("<Q", f.read(8))[0]
+            header: dict = json.loads(f.read(header_size).decode("utf-8"))
+            data_start = 8 + header_size
+            for key, info in header.items():
+                if key == "__metadata__":
+                    continue
+                dtype = _dtype_map[info["dtype"]]
+                shape = info["shape"]
+                off0, off1 = info["data_offsets"]
+                f.seek(data_start + off0)
+                raw = f.read(off1 - off0)
+                t = torch.frombuffer(raw, dtype=dtype)
+                if shape:
+                    t = t.reshape(shape)
+                state_dict[key] = t.clone()
+        return state_dict
+
     @classmethod
     def from_pretrained(
         cls, pretrained_model_name_or_path: str, config_name: str, weight_name: str
@@ -96,7 +132,14 @@ class SF3D(BaseModule):
         cfg = OmegaConf.load(config_path)
         OmegaConf.resolve(cfg)
         model = cls(cfg)
-        load_model(model, weight_path)
+        # Use pure-Python I/O loader to avoid the safetensors mmap segfault on
+        # Windows systems with limited pagefile space.
+        print("Loading model weights (no-mmap mode)...", flush=True)
+        state_dict = cls._load_safetensors_no_mmap(weight_path)
+        _missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if unexpected:
+            print(f"Unexpected keys ignored: {len(unexpected)}", flush=True)
+        print("Weights loaded successfully.", flush=True)
         return model
 
     @property
@@ -134,6 +177,29 @@ class SF3D(BaseModule):
                 dtype=torch.float32,
             ),
         )
+        self.register_buffer(
+            "background_color",
+            torch.as_tensor(self.cfg.background_color, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "default_c2w_cond",
+            default_cond_c2w(self.cfg.default_distance),
+            persistent=False,
+        )
+        intrinsic_cond, intrinsic_normed_cond = create_intrinsic_from_fov_deg(
+            self.cfg.default_fovy_deg,
+            self.cfg.cond_image_size,
+            self.cfg.cond_image_size,
+        )
+        self.register_buffer(
+            "default_intrinsic_cond", intrinsic_cond.float(), persistent=False
+        )
+        self.register_buffer(
+            "default_intrinsic_normed_cond",
+            intrinsic_normed_cond.float(),
+            persistent=False,
+        )
         self.isosurface_helper = MarchingTetrahedraHelper(
             self.cfg.isosurface_resolution,
             os.path.join(
@@ -152,13 +218,13 @@ class SF3D(BaseModule):
         self, triplanes: Float[Tensor, "B 3 Cp Hp Wp"]
     ) -> list[Mesh]:
         meshes = []
+        grid_vertices = scale_tensor(
+            self.isosurface_helper.grid_vertices.to(triplanes.device),
+            self.isosurface_helper.points_range,
+            self.bbox,
+        )
         for i in range(triplanes.shape[0]):
             triplane = triplanes[i]
-            grid_vertices = scale_tensor(
-                self.isosurface_helper.grid_vertices.to(triplanes.device),
-                self.isosurface_helper.points_range,
-                self.bbox,
-            )
 
             values = self.query_triplane(grid_vertices, triplane)
             decoded = self.decoder(values, include=["vertex_offset", "density"])
@@ -249,6 +315,8 @@ class SF3D(BaseModule):
         remesh: Literal["none", "triangle", "quad"] = "none",
         vertex_count: int = -1,
         estimate_illumination: bool = False,
+        bake_normal: bool = True,
+        bake_texture: bool = True,
     ) -> Tuple[Union[trimesh.Trimesh, List[trimesh.Trimesh]], dict[str, Any]]:
         if isinstance(image, list):
             rgb_cond = []
@@ -264,27 +332,28 @@ class SF3D(BaseModule):
             mask_cond, rgb_cond = self.prepare_image(image)
             batch_size = 1
 
-        c2w_cond = default_cond_c2w(self.cfg.default_distance).to(self.device)
-        intrinsic, intrinsic_normed_cond = create_intrinsic_from_fov_deg(
-            self.cfg.default_fovy_deg,
-            self.cfg.cond_image_size,
-            self.cfg.cond_image_size,
-        )
-
         batch = {
             "rgb_cond": rgb_cond,
             "mask_cond": mask_cond,
-            "c2w_cond": c2w_cond.view(1, 1, 4, 4).repeat(batch_size, 1, 1, 1),
-            "intrinsic_cond": intrinsic.to(self.device)
-            .view(1, 1, 3, 3)
-            .repeat(batch_size, 1, 1, 1),
-            "intrinsic_normed_cond": intrinsic_normed_cond.to(self.device)
-            .view(1, 1, 3, 3)
-            .repeat(batch_size, 1, 1, 1),
+            "c2w_cond": self.default_c2w_cond.view(1, 1, 4, 4).expand(
+                batch_size, -1, -1, -1
+            ),
+            "intrinsic_cond": self.default_intrinsic_cond.view(1, 1, 3, 3).expand(
+                batch_size, -1, -1, -1
+            ),
+            "intrinsic_normed_cond": self.default_intrinsic_normed_cond.view(
+                1, 1, 3, 3
+            ).expand(batch_size, -1, -1, -1),
         }
 
         meshes, global_dict = self.generate_mesh(
-            batch, bake_resolution, remesh, vertex_count, estimate_illumination
+            batch,
+            bake_resolution,
+            remesh,
+            vertex_count,
+            estimate_illumination,
+            bake_normal,
+            bake_texture,
         )
         if batch_size == 1:
             return meshes[0], global_dict
@@ -307,7 +376,7 @@ class SF3D(BaseModule):
         )
         mask_cond = img_cond[:, :, -1:]
         rgb_cond = torch.lerp(
-            torch.tensor(self.cfg.background_color, device=self.device)[None, None, :],
+            self.background_color[None, None, :],
             img_cond[:, :, :3],
             mask_cond,
         )
@@ -321,6 +390,8 @@ class SF3D(BaseModule):
         remesh: Literal["none", "triangle", "quad"] = "none",
         vertex_count: int = -1,
         estimate_illumination: bool = False,
+        bake_normal: bool = True,
+        bake_texture: bool = True,
     ) -> Tuple[List[trimesh.Trimesh], dict[str, Any]]:
         batch["rgb_cond"] = self.image_processor(
             batch["rgb_cond"], self.cfg.cond_image_size
@@ -338,11 +409,11 @@ class SF3D(BaseModule):
         if self.global_estimator is not None and estimate_illumination:
             global_dict.update(self.global_estimator(non_postprocessed_codes))
 
-        device = get_device()
-        with torch.no_grad():
+        device_type = self.device.type
+        with torch.inference_mode():
             with torch.autocast(
-                device_type=device, enabled=False
-            ) if "cuda" in device else nullcontext():
+                device_type=device_type, enabled=False
+            ) if device_type == "cuda" else nullcontext():
                 meshes = self.triplane_to_meshes(scene_codes)
 
                 rets = []
@@ -363,33 +434,77 @@ class SF3D(BaseModule):
                             )
 
                     print("After Remesh", mesh.v_pos.shape[0], mesh.t_pos_idx.shape[0])
+                    if not bake_texture:
+                        tmesh = trimesh.Trimesh(
+                            vertices=convert_data(mesh.v_pos),
+                            faces=convert_data(mesh.t_pos_idx),
+                            process=False,
+                        )
+                        tmesh.visual.vertex_colors = np.tile(
+                            np.array([190, 195, 205, 255], dtype=np.uint8),
+                            (tmesh.vertices.shape[0], 1),
+                        )
+                        rot = trimesh.transformations.rotation_matrix(
+                            np.radians(-90), [1, 0, 0]
+                        )
+                        tmesh.apply_transform(rot)
+                        tmesh.apply_transform(
+                            trimesh.transformations.rotation_matrix(
+                                np.radians(90), [0, 1, 0]
+                            )
+                        )
+                        tmesh.invert()
+                        rets.append(tmesh)
+                        continue
+
                     mesh.unwrap_uv()
 
                     # Build textures
-                    rast = self.baker.rasterize(
-                        mesh.v_tex, mesh.t_pos_idx, bake_resolution
-                    )
+                    baker_device = mesh.v_pos.device
+                    try:
+                        rast = self.baker.rasterize(
+                            mesh.v_tex, mesh.t_pos_idx, bake_resolution
+                        )
+                    except NotImplementedError as exc:
+                        if (
+                            baker_device.type != "cuda"
+                            or "texture_baker_cpp::rasterize" not in str(exc)
+                        ):
+                            raise
+                        print(
+                            "CUDA texture baker extension is unavailable; "
+                            "using CPU texture baking for this run."
+                        )
+                        baker_device = torch.device("cpu")
+                        rast = self.baker.rasterize(
+                            mesh.v_tex.cpu(), mesh.t_pos_idx.cpu(), bake_resolution
+                        )
                     bake_mask = self.baker.get_mask(rast)
+                    mesh_faces_for_bake = mesh.t_pos_idx.to(baker_device)
 
                     pos_bake = self.baker.interpolate(
-                        mesh.v_pos,
+                        mesh.v_pos.to(baker_device),
                         rast,
-                        mesh.t_pos_idx,
+                        mesh_faces_for_bake,
                     )
-                    gb_pos = pos_bake[bake_mask]
+                    gb_pos = pos_bake[bake_mask].to(scene_codes.device)
 
                     tri_query = self.query_triplane(gb_pos, scene_codes[i])[0]
                     decoded = self.decoder(
                         tri_query, exclude=["density", "vertex_offset"]
                     )
 
-                    nrm = self.baker.interpolate(
-                        mesh.v_nrm,
-                        rast,
-                        mesh.t_pos_idx,
-                    )
-                    gb_nrm = F.normalize(nrm[bake_mask], dim=-1)
-                    decoded["normal"] = gb_nrm
+                    gb_nrm = None
+                    if bake_normal:
+                        nrm = self.baker.interpolate(
+                            mesh.v_nrm.to(baker_device),
+                            rast,
+                            mesh_faces_for_bake,
+                        )
+                        gb_nrm = F.normalize(
+                            nrm[bake_mask].to(scene_codes.device), dim=-1
+                        )
+                        decoded["normal"] = gb_nrm
 
                     # Check if any keys in global_dict start with decoded_
                     for k, v in global_dict.items():
@@ -400,7 +515,9 @@ class SF3D(BaseModule):
                         "albedo": decoded["features"],
                         "roughness": decoded["roughness"],
                         "metallic": decoded["metallic"],
-                        "normal": normalize(decoded["perturb_normal"]),
+                        "normal": normalize(decoded["perturb_normal"])
+                        if bake_normal
+                        else None,
                         "bump": None,
                     }
 
@@ -420,15 +537,17 @@ class SF3D(BaseModule):
                             )
                             if v.shape == f.shape:
                                 continue
+                            bake_mask_v = bake_mask.to(v.device)
                             if k == "normal":
+                                assert gb_nrm is not None
                                 # Use un-normalized tangents here so that larger smaller tris
                                 # Don't effect the tangents that much
                                 tng = self.baker.interpolate(
-                                    mesh.v_tng,
+                                    mesh.v_tng.to(baker_device),
                                     rast,
-                                    mesh.t_pos_idx,
+                                    mesh_faces_for_bake,
                                 )
-                                gb_tng = tng[bake_mask]
+                                gb_tng = tng[bake_mask].to(scene_codes.device)
                                 gb_tng = F.normalize(gb_tng, dim=-1)
                                 gb_btng = F.normalize(
                                     torch.cross(gb_nrm, gb_tng, dim=-1), dim=-1
@@ -448,19 +567,20 @@ class SF3D(BaseModule):
                                     0, 1
                                 )
 
-                                f[bake_mask] = normal_tangent.view(-1, 3)
+                                f[bake_mask_v] = normal_tangent.view(-1, 3)
                                 mat_out["bump"] = f
                             else:
-                                f[bake_mask] = v.view(-1, v.shape[-1])
+                                f[bake_mask_v] = v.view(-1, v.shape[-1])
                                 mat_out[k] = f
 
                     def uv_padding(arr):
                         if arr.ndim == 1:
                             return arr
+                        padding_mask = bake_mask.to(arr.device)
                         return (
                             dilate_fill(
                                 arr.permute(2, 0, 1)[None, ...].contiguous(),
-                                bake_mask.unsqueeze(0).unsqueeze(0),
+                                padding_mask.unsqueeze(0).unsqueeze(0),
                                 iterations=bake_resolution // 150,
                             )
                             .squeeze(0)

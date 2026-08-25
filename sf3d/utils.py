@@ -2,7 +2,6 @@ import os
 from typing import Any, Union
 
 import numpy as np
-import rembg
 import torch
 import torchvision.transforms.functional as torchvision_F
 from PIL import Image
@@ -20,6 +19,19 @@ def get_device():
     elif torch.backends.mps.is_available():
         device = "mps"
     return device
+
+
+def get_autocast_dtype(device: Union[str, torch.device]):
+    device = torch.device(device)
+    if device.type != "cuda":
+        return None
+
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+
+    major, _minor = torch.cuda.get_device_capability(device_index)
+    return torch.bfloat16 if major >= 8 else torch.float16
 
 
 def create_intrinsic_from_fov_deg(fov_deg: float, cond_height: int, cond_width: int):
@@ -49,6 +61,22 @@ def default_cond_c2w(distance: float):
     return c2w_cond
 
 
+def _import_rembg():
+    try:
+        import rembg
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "rembg is required for images without transparency. Install dependencies "
+            "with `python -m pip install -r requirements.txt`, or rerun with "
+            "`--no-remove-bg` if your input is already a clean RGBA/transparent PNG."
+        ) from exc
+    return rembg
+
+
+def new_rembg_session() -> Any:
+    return _import_rembg().new_session()
+
+
 def remove_background(
     image: Image,
     rembg_session: Any = None,
@@ -60,6 +88,7 @@ def remove_background(
         do_remove = False
     do_remove = do_remove or force
     if do_remove:
+        rembg = _import_rembg()
         image = rembg.remove(image, session=rembg_session, **rembg_kwargs)
     return image
 

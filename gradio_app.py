@@ -7,7 +7,6 @@ from typing import Any
 
 import gradio as gr
 import numpy as np
-import rembg
 import torch
 from gradio_litmodel3d import LitModel3D
 from PIL import Image
@@ -17,7 +16,7 @@ from sf3d.system import SF3D
 
 os.environ["GRADIO_TEMP_DIR"] = os.path.join(os.environ.get("TMPDIR", "/tmp"), "gradio")
 
-rembg_session = rembg.new_session()
+rembg_session = None
 
 COND_WIDTH = 512
 COND_HEIGHT = 512
@@ -33,6 +32,18 @@ intrinsic, intrinsic_normed_cond = sf3d_utils.create_intrinsic_from_fov_deg(
 
 generated_files = []
 
+
+def configure_torch_runtime() -> None:
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+
+
 # Delete previous gradio temp dir folder
 if os.path.exists(os.environ["GRADIO_TEMP_DIR"]):
     print(f"Deleting {os.environ['GRADIO_TEMP_DIR']}")
@@ -41,6 +52,7 @@ if os.path.exists(os.environ["GRADIO_TEMP_DIR"]):
     shutil.rmtree(os.environ["GRADIO_TEMP_DIR"])
 
 device = sf3d_utils.get_device()
+configure_torch_runtime()
 
 model = SF3D.from_pretrained(
     "stabilityai/stable-fast-3d",
@@ -57,12 +69,11 @@ example_files = [
 
 def run_model(input_image, remesh_option, vertex_count, texture_size):
     start = time.time()
-    with torch.no_grad():
+    with torch.inference_mode():
         with torch.autocast(
-            device_type=device, dtype=torch.bfloat16
+            device_type="cuda", dtype=sf3d_utils.get_autocast_dtype(device)
         ) if "cuda" in device else nullcontext():
-            model_batch = create_batch(input_image)
-            model_batch = {k: v.to(device) for k, v in model_batch.items()}
+            model_batch = create_batch(input_image, device=device)
             trimesh_mesh, _glob_dict = model.generate_mesh(
                 model_batch, texture_size, remesh_option, vertex_count
             )
@@ -79,7 +90,9 @@ def run_model(input_image, remesh_option, vertex_count, texture_size):
     return tmp_file.name
 
 
-def create_batch(input_image: Image) -> dict[str, Any]:
+def create_batch(
+    input_image: Image, device: str | torch.device | None = None
+) -> dict[str, Any]:
     img_cond = (
         torch.from_numpy(
             np.asarray(input_image.resize((COND_WIDTH, COND_HEIGHT))).astype(np.float32)
@@ -88,17 +101,22 @@ def create_batch(input_image: Image) -> dict[str, Any]:
         .float()
         .clip(0, 1)
     )
+    if device is not None:
+        img_cond = img_cond.to(device, non_blocking=True)
     mask_cond = img_cond[:, :, -1:]
+    background_color = torch.as_tensor(
+        BACKGROUND_COLOR, dtype=img_cond.dtype, device=img_cond.device
+    )
     rgb_cond = torch.lerp(
-        torch.tensor(BACKGROUND_COLOR)[None, None, :], img_cond[:, :, :3], mask_cond
+        background_color[None, None, :], img_cond[:, :, :3], mask_cond
     )
 
     batch_elem = {
         "rgb_cond": rgb_cond,
         "mask_cond": mask_cond,
-        "c2w_cond": c2w_cond.unsqueeze(0),
-        "intrinsic_cond": intrinsic.unsqueeze(0),
-        "intrinsic_normed_cond": intrinsic_normed_cond.unsqueeze(0),
+        "c2w_cond": c2w_cond.to(img_cond.device).unsqueeze(0),
+        "intrinsic_cond": intrinsic.to(img_cond.device).unsqueeze(0),
+        "intrinsic_normed_cond": intrinsic_normed_cond.to(img_cond.device).unsqueeze(0),
     }
     # Add batch dim
     batched = {k: v.unsqueeze(0) for k, v in batch_elem.items()}
@@ -119,8 +137,17 @@ def checkerboard(squares: int, size: int, min_value: float = 0.5):
     )
 
 
+def get_rembg_session():
+    global rembg_session
+    if rembg_session is None:
+        rembg_session = sf3d_utils.new_rembg_session()
+    return rembg_session
+
+
 def remove_background(input_image: Image) -> Image:
-    return rembg.remove(input_image, session=rembg_session)
+    return sf3d_utils.remove_background(
+        input_image, rembg_session=get_rembg_session(), force=True
+    )
 
 
 def show_mask_img(input_image: Image) -> Image:
@@ -284,9 +311,9 @@ with gr.Blocks() as demo:
 
             texture_size = gr.Slider(
                 label="Texture Size",
-                minimum=512,
+                minimum=256,
                 maximum=2048,
-                value=1024,
+                value=512,
                 step=256,
                 visible=True,
             )

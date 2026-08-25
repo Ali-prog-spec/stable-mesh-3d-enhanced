@@ -1,129 +1,178 @@
-# SF3D: Stable Fast 3D Mesh Reconstruction with UV-unwrapping and Illumination Disentanglement
+# AI Mesh Studio - Enhanced Stable Fast 3D
 
-<a href="https://arxiv.org/abs/2408.00653"><img src="https://img.shields.io/badge/Arxiv-2408.00653-B31B1B.svg"></a> <a href="https://huggingface.co/stabilityai/stable-fast-3d"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model_Card-Huggingface-orange"></a> <a href="https://huggingface.co/spaces/stabilityai/stable-fast-3d"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Gradio%20Demo-Huggingface-orange"></a>
+AI Mesh Studio is a startup-style AI platform that wraps Stable Fast 3D as the core inference engine and adds a polished application layer for image-to-3D, text-to-3D, model history, exports, and auth-powered workflows.
 
-<div align="center">
-  <img src="demo_files/teaser.gif" alt="Teaser">
-</div>
+## Project overview
 
-<br>
+This repository preserves the original Stable Fast 3D implementation in the `sf3d/` package and keeps it as the inference engine. The new application surface adds:
 
-This is the official codebase for **Stable Fast 3D**, a state-of-the-art open-source model for **fast** feedforward 3D mesh reconstruction from a single image.
+- FastAPI backend with REST endpoints
+- SQLite-backed metadata storage
+- JWT authentication foundation
+- AI pipeline wrappers under `ai_engine/`
+- React + Three.js dashboard frontend
+- Output management for generated GLB and OBJ assets
 
-<br>
+## Architecture
 
-<p align="center">
-    <img width="450" src="demo_files/comp.gif"/>
-</p>
-
-<p align="center">
-    <img width="450" src="demo_files/scatterplot.jpg"/>
-</p>
-
-Stable Fast 3D is based on [TripoSR](https://github.com/VAST-AI-Research/TripoSR) but introduces several new key techniques. For one, we explicitly optimize our model to produce good meshes without artifacts alongside textures with UV unwrapping. We also delight the color and predict material parameters so the assets can be easily integrated into a game. We achieve all of this while still maintaining the fast inference speeds of TripoSR.
-
-## Getting Started
-
-### Installation
-
-Ensure your environment is:
-- Python >= 3.8
-- Optional: CUDA or MPS has to be available
-- For Windows **(experimental)**: Visual Studio 2022
-- Has PyTorch installed according to your platform: https://pytorch.org/get-started/locally/ [Make sure the Pytorch CUDA version matches your system's.]
-- Update setuptools by `pip install -U setuptools==69.5.1`
-- Install wheel by `pip install wheel`
-
-Then, install the remaining requirements with `pip install -r requirements.txt`.
-For the gradio demo, an additional `pip install -r requirements-demo.txt` is required.
-
-### Requesting Access and Login
-
-Our model is gated at [Hugging Face](https://huggingface.co):
-
-1. Log in to Hugging Face and request access [here](https://huggingface.co/stabilityai/stable-fast-3d).
-2. Create an access token with read permissions [here](https://huggingface.co/settings/tokens).
-3. Run `huggingface-cli login` in the environment and enter the token.
-
-### Support for MPS (for Mac Silicon) **(experimental)**
-
-Stable Fast 3D can also run on Macs via the MPS backend, with the texture baker using custom metal kernels similar to the corresponding CUDA kernels.
-
-Note that support is **experimental** and not guaranteed to give the same performance and/or quality as the CUDA backend.
-
-You will need to install OpenMP runtime to enable clang support for `-fopenmp`. Follow the tutorial here https://mac.r-project.org/openmp/ 
-
-MPS backend support was tested on M1 max 64GB with the latest PyTorch nightly release. We recommend you install the latest PyTorch (2.4.0 as of writing) and/or the nightly version to avoid any issues that my arise with older PyTorch versions.
-
-You also need to run the code with `PYTORCH_ENABLE_MPS_FALLBACK=1`.
-
-MPS currently consumes more memory compared to the CUDA PyTorch backend. We recommend running the CPU version if your system has less than 32GB of unified memory.
-
-### Windows Support **(experimental)**
-
-To run Stable Fast 3D on Windows, you must install Visual Studio (currently tested on VS 2022) and the appropriate PyTorch and CUDA versions.
-Then, follow the installation steps as mentioned above.
-
-Note that Windows support is **experimental** and not guaranteed to give the same performance and/or quality as Linux.
-
-### CPU Support
-
-CPU backend will automatically be used if no GPU is detected in your system.
-
-If you have a GPU but are facing issues and want to use the CPU backend instead, set the environment variable `SF3D_USE_CPU=1` to force the CPU backend.
-
-### Manual Inference
-
-```sh
-python run.py demo_files/examples/chair1.png --output-dir output/
+```text
+User
+  |
+  v
+React Frontend
+  |
+  v
+FastAPI Backend
+  |
+  +--> Auth + model history
+  +--> AI service orchestration
+  +--> SQLite database
+  |
+  v
+AI Engine
+  |
+  +--> Stable Fast 3D inference
+  +--> Prompt optimization
+  +--> Mesh optimization
+  +--> Export pipeline
 ```
-This will save the reconstructed 3D model as a GLB file to `output/`. You can also specify more than one image path separated by spaces. The default options takes about **6GB VRAM** for a single image input.
 
-You may also use `--texture-resolution` to specify the resolution in pixels of the output texture and `--remesh_option` to specify the remeshing operation (None, Triangle, Quad).
+## Repository structure
 
-For detailed usage of this script, use `python run.py --help`.
+```text
+backend/
+  app/
+    main.py
+    api/
+    services/
+    models/
+    database/
+    utils/
+frontend/
+  React app
+ai_engine/
+  stable-fast-3d integration and pipeline wrappers
+models/
+outputs/
+uploads/
+docs/
+```
 
-### Local Gradio App
+## Installation
 
-```sh
+1. Create and activate a Python virtual environment.
+2. Install a CUDA-enabled PyTorch build for your NVIDIA GPU. CPU-only PyTorch will work, but generation will be much slower.
+3. Install the project dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+4. Build the local native extensions after PyTorch is installed:
+
+```bash
+pip install --no-build-isolation -r requirements-native.txt
+```
+
+5. Log in to Hugging Face after accepting access to `stabilityai/stable-fast-3d`:
+
+```bash
+huggingface-cli login
+```
+
+6. Install the optional Gradio demo dependencies:
+
+```bash
+pip install -r requirements-demo.txt
+```
+
+7. Install the optional frontend dependencies:
+
+```bash
+cd frontend
+npm install
+```
+
+## GPU requirements
+
+- Recommended: CUDA-enabled GPU with 8GB+ VRAM
+- CPU fallback is supported for lower-end environments
+- The Stable Fast 3D model itself remains the inference engine and should be treated as a core dependency
+
+## Usage
+
+### Fast direct generation
+
+```bash
+python run.py demo_files/examples/chair1.png --device cuda --fast --output-dir output_fast
+```
+
+For the fastest shape preview, skip UV unwrap and texture baking:
+
+```bash
+python run.py demo_files/examples/chair1.png --device cuda --fast --geometry-only --output-dir output_preview
+```
+
+For an image that already has a transparent/alpha background, skip background removal:
+
+```bash
+python run.py path/to/clean_rgba.png --device cuda --fast --no-remove-bg --output-dir output_fast
+```
+
+### Backend
+
+```bash
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm run dev
+```
+
+### Stable Fast 3D original demo
+
+```bash
 python gradio_app.py
 ```
 
+## Speed settings
 
-## ComfyUI extension
+- Use CUDA whenever available. Set `SF3D_USE_CPU=1` only when you intentionally want CPU mode.
+- CUDA autocast automatically uses FP16 on RTX 20-series/Turing GPUs and BF16 on newer Ampere+ GPUs.
+- The app defaults to 256px texture baking for faster previews. Use 512px for better texture detail.
+- Use `--geometry-only` for the fastest CLI preview. It exports shape only, without textures.
+- OBJ export is skipped by default because it requires an extra mesh load/export pass. Set `SF3D_EXPORT_OBJ=true` if you need OBJ files.
+- If a very low-VRAM GPU repeatedly runs out of memory, set `SF3D_FORCE_CPU_LOW_VRAM=true`.
+- Keep remeshing set to `none` for fastest generation. Triangle and quad remeshing add CPU work.
 
-Custom nodes and an [example workflow](./demo_files/workflows/sf3d_example.json) are provided for [ComfyUI](https://github.com/comfyanonymous/ComfyUI).
+## API endpoints
 
-To install:
+- `POST /api/generate`
+- `GET /api/models`
+- `GET /api/models/{id}`
+- `GET /api/download/{id}`
+- `POST /auth/register`
+- `POST /auth/login`
 
-* Clone this repo into ```custom_nodes```:
- ```shell
-  $ cd ComfyUI/custom_nodes
-  $ git clone https://github.com/Stability-AI/stable-fast-3d
- ```
-* Install dependencies:
- ```shell
-  $ cd stable-fast-3d
-  $ pip install -r requirements.txt
- ```
-* Restart ComfyUI
+## Screenshots
 
-## Remesher Options:
+Add screenshots under the `docs/` folder or update this section with a screenshot gallery once assets are collected.
 
-  -`none`: mesh unchanged after generation. No CPU overhead.
+## Future improvements
 
-  -`triangle`: verticies and edges are rearranged to form a triangle topography. Implementation is from: *"[A Remeshing Approach to Multiresolution Modeling](https://github.com/sgsellan/botsch-kobbelt-remesher-libigl)" by M. Botsch and L. Kobbelt*. CPU overhead expected.
+- Replace the placeholder text-to-image provider with a production image model
+- Add model previews, thumbnail extraction, and background jobs
+- Add versioned asset storage and cloud export support
+- Add per-user quotas, billing, and team workflows
 
-  -`quad`: verticies and edges are rearanged in quadrilateral topography with a proper quad flow. The quad mesh is split into triangles for export with GLB. Implementation is from *"[Instant Field-Aligned Meshes](https://github.com/wjakob/instant-meshes)" from Jakob et al.*. CPU overhead expected.
+## License
 
-Additionally the target vertex count can be specified. This is not a hard constraint but a rough vertex count the method aims to create. This target is ignored if the remesher is set to `none`.
+See [LICENSE.md](LICENSE.md).
 
 ## Citation
-```BibTeX
-@article{sf3d2024,
-  title={SF3D: Stable Fast 3D Mesh Reconstruction with UV-unwrapping and Illumination Disentanglement},
-  author={Boss, Mark and Huang, Zixuan and Vasishta, Aaryaman and Jampani, Varun},
-  journal={arXiv preprint},
-  year={2024}
-}
-```
+
+This project keeps the original Stable Fast 3D research engine intact and adds a production application shell around it.
+

@@ -1,0 +1,7 @@
+cd ~/Desktop/stable-fast-3d
+source .venv/Scripts/activate
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+
+cd ~/Desktop/stable-fast-3d/frontend
+npm.cmd run dev -- --host 127.0.0.1 --port 5173
